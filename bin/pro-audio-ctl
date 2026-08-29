@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+#
+# pro-audio-ctl -- backend for the Pro Audio Omarchy panel.
+#
+# The panel shells out to exactly one command per poll and parses one JSON
+# object, rather than spawning a process per value. Everything the panel can
+# change goes through a subcommand here so the QML stays declarative.
+#
+#   status                    one JSON object describing the whole audio stack
+#   quantum <n|auto>          force the graph buffer size (auto = follow clients)
+#   rate <hz|auto>            force the graph sample rate
+#   scarlett <key> <value>    set a hardware control (see KEYS below)
+#
+# KEYS: direct-monitor 0|1 · phantom 0|1 · air <index> · inst <index>
+#
+# Scarlett controls are located by matching the control NAME, never a hardcoded
+# numid. Numids shift between firmware revisions, and the names carry channel
+# numbers that differ across the Scarlett range, so each key matches the part of
+# the name that is stable for that function.
+
+set -uo pipefail
+
+# ---------------------------------------------------------------------------
+# Scarlett helpers
+# ---------------------------------------------------------------------------
+
+# ALSA card id comes from the device's product string ("Gen" for a Solo 4th Gen),
+# so it is discovered rather than assumed.
+scarlett_card() {
+  awk '/\]: USB-Audio - .*Scarlett/ {gsub(/[][]/,"",$2); print $2; exit}' /proc/asound/cards 2>/dev/null
+}
+
+# First numid whose control name matches the given extended regex.
+ctl_numid() {
+  local card="$1" pattern="$2"
+  amixer -c "$card" controls 2>/dev/null \
+    | grep -iE "name='[^']*${pattern}[^']*'" \
+    | head -1 \
+    | grep -oP 'numid=\K[0-9]+'
+}
+
+# Raw ": values=..." payload for a numid.
+ctl_value() {
+  local card="$1" numid="$2"
+  [[ -n $numid ]] || return 1
+  amixer -c "$card" cget "numid=$numid" 2>/dev/null | grep -oP '^\s*: values=\K.*'
+}
+
+# Enum controls report an index; the panel needs the labels to build a dropdown.
+ctl_enum_items() {
+  local card="$1" numid="$2"
+  [[ -n $numid ]] || return 1
+  amixer -c "$card" cget "numid=$numid" 2>/dev/null \
+    | grep -oP "^\s*; Item #[0-9]+ '\K[^']+"
+}
+
+json_string_array() {
+  local first=1 item
+  printf '['
+  while IFS= read -r item; do
+    [[ -n $item ]] || continue
+    [[ $first -eq 1 ]] || printf ','
+    first=0
+    printf '"%s"' "${item//\"/\\\"}"
+  done
+  printf ']'
+}
+
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+cmd_status() {
+  local rate quantum forced_q forced_r allowed
+  local meta
+  meta=$(pw-metadata -n settings 2>/dev/null)
+
+  rate=$(grep -oP "clock.rate' value:'\K[0-9]+"           <<<"$meta" | head -1)
+  quantum=$(grep -oP "clock.quantum' value:'\K[0-9]+"     <<<"$meta" | head -1)
+  forced_q=$(grep -oP "clock.force-quantum' value:'\K[0-9]+" <<<"$meta" | head -1)
+  forced_r=$(grep -oP "clock.force-rate' value:'\K[0-9]+"    <<<"$meta" | head -1)
+  # PipeWire prints this as '[ 44100, 48000, ... ]'. The separator is a comma,
+  # so the capture has to admit commas and then strip them -- a digits-and-spaces
+  # class silently stops at the first one and reports a single rate.
+  allowed=$(grep -oP "clock.allowed-rates' value:'\[\K[^]]*" <<<"$meta" | head -1 | tr ',' ' ')
+
+  rate=${rate:-0}; quantum=${quantum:-0}
+  forced_q=${forced_q:-0}; forced_r=${forced_r:-0}
+
+  # A forced quantum is the one actually in effect, so report that as current.
+  local eff_q=$quantum
+  [[ ${forced_q:-0} -gt 0 ]] && eff_q=$forced_q
+  local eff_r=$rate
+  [[ ${forced_r:-0} -gt 0 ]] && eff_r=$forced_r
+
+  local latency="0"
+  [[ ${eff_r:-0} -gt 0 ]] && latency=$(awk "BEGIN{printf \"%.2f\", $eff_q/$eff_r*1000}")
+
+  # --- realtime: the ground truth is the scheduling class of the live threads,
+  # not the rlimit, because the daemon may have started before a group change.
+  local pid rt_count rt_prio=0
+  pid=$(pgrep -x pipewire | head -1)
+  rt_count=0
+  if [[ -n $pid ]]; then
+    rt_count=$(ps -L -o cls=,rtprio= -p "$pid" 2>/dev/null | awk '$1=="FF"||$1=="RR"' | wc -l)
+    rt_prio=$(ps -L -o cls=,rtprio= -p "$pid" 2>/dev/null | awk '$1=="FF"||$1=="RR"{print $2; exit}')
+  fi
+  rt_prio=${rt_prio:-0}
+
+  # --- xruns and DSP load from pw-top's single-shot batch output.
+  # ERR is cumulative per node; the busy/quantum ratio is the load headroom.
+  local xruns=0 load="0"
+  if command -v pw-top >/dev/null 2>&1; then
+    local top
+    top=$(pw-top -b -n 1 2>/dev/null)
+    xruns=$(awk 'NR>1 && $9 ~ /^[0-9]+$/ {s+=$9} END{print s+0}' <<<"$top")
+    load=$(awk 'NR>1 && $7 ~ /^[0-9.]+$/ && $7+0>m {m=$7+0} END{printf "%.3f", m+0}' <<<"$top")
+  fi
+
+  # --- Scarlett hardware ---
+  local card fw fwmin sync dmon phantom air inst
+  local n_fw n_fwmin n_sync n_dmon n_phantom n_air n_inst
+  card=$(scarlett_card)
+
+  printf '{'
+  printf '"rate":%s,'          "${eff_r:-0}"
+  printf '"baseRate":%s,'      "${rate:-0}"
+  printf '"quantum":%s,'       "${eff_q:-0}"
+  printf '"forcedQuantum":%s,' "${forced_q:-0}"
+  printf '"forcedRate":%s,'    "${forced_r:-0}"
+  printf '"latencyMs":%s,'     "${latency:-0}"
+  printf '"allowedRates":['
+  if [[ -n ${allowed:-} ]]; then
+    local first=1 r
+    for r in $allowed; do [[ $first -eq 1 ]] || printf ','; first=0; printf '%s' "$r"; done
+  fi
+  printf '],'
+  printf '"rt":{"threads":%s,"priority":%s,"ok":%s},' \
+    "${rt_count:-0}" "${rt_prio:-0}" "$([[ ${rt_count:-0} -gt 0 ]] && echo true || echo false)"
+  printf '"xruns":%s,' "${xruns:-0}"
+  printf '"dspLoad":%s,' "${load:-0}"
+
+  if [[ -z $card ]]; then
+    printf '"scarlett":{"present":false}'
+  else
+    n_fw=$(ctl_numid "$card" "Firmware Version")
+    n_fwmin=$(ctl_numid "$card" "Minimum Firmware Version")
+    n_sync=$(ctl_numid "$card" "Sync Status")
+    n_dmon=$(ctl_numid "$card" "Direct Monitor")
+    n_phantom=$(ctl_numid "$card" "Phantom Power")
+    n_air=$(ctl_numid "$card" "Air")
+    n_inst=$(ctl_numid "$card" "Level Capture Enum")
+
+    # "Firmware Version" is a prefix of "Minimum Firmware Version", so the plain
+    # match can land on the minimum. Re-resolve it as the lower of the two numids.
+    if [[ -n $n_fw && -n $n_fwmin && $n_fw -eq $n_fwmin ]]; then
+      n_fw=$(amixer -c "$card" controls 2>/dev/null \
+             | grep -iE "name='Firmware Version'" | head -1 | grep -oP 'numid=\K[0-9]+')
+    fi
+
+    fw=$(ctl_value "$card" "$n_fw");        fw=${fw:-0}
+    fwmin=$(ctl_value "$card" "$n_fwmin");  fwmin=${fwmin:-0}
+    sync=$(ctl_value "$card" "$n_sync");    sync=${sync:-0}
+    dmon=$(ctl_value "$card" "$n_dmon");    dmon=${dmon:-off}
+    phantom=$(ctl_value "$card" "$n_phantom"); phantom=${phantom:-off}
+    air=$(ctl_value "$card" "$n_air");      air=${air:-0}
+    inst=$(ctl_value "$card" "$n_inst");    inst=${inst:-0}
+
+    printf '"scarlett":{'
+    printf '"present":true,'
+    printf '"card":"%s",' "$card"
+    printf '"firmware":%s,' "${fw:-0}"
+    printf '"firmwareMin":%s,' "${fwmin:-0}"
+    printf '"sync":%s,' "$([[ ${sync:-0} == "1" ]] && echo true || echo false)"
+    printf '"directMonitor":%s,' "$([[ ${dmon:-off} == "on" ]] && echo true || echo false)"
+    printf '"phantom":%s,' "$([[ ${phantom:-off} == "on" ]] && echo true || echo false)"
+    printf '"air":%s,' "${air:-0}"
+    printf '"inst":%s,' "${inst:-0}"
+    printf '"airItems":';  ctl_enum_items "$card" "$n_air"  | json_string_array; printf ','
+    printf '"instItems":'; ctl_enum_items "$card" "$n_inst" | json_string_array
+    printf '}'
+  fi
+  printf '}\n'
+}
+
+# ---------------------------------------------------------------------------
+# setters
+# ---------------------------------------------------------------------------
+
+# force-quantum/force-rate override the graph live, with no daemon restart and
+# no dropped client connections. 0 hands control back to the negotiated value.
+cmd_quantum() {
+  local v="${1:-auto}"
+  [[ $v == "auto" ]] && v=0
+  pw-metadata -n settings 0 clock.force-quantum "$v" >/dev/null 2>&1
+}
+
+cmd_rate() {
+  local v="${1:-auto}"
+  [[ $v == "auto" ]] && v=0
+  pw-metadata -n settings 0 clock.force-rate "$v" >/dev/null 2>&1
+}
+
+cmd_scarlett() {
+  local key="${1:-}" value="${2:-}"
+  local card numid pattern
+  card=$(scarlett_card)
+  [[ -n $card ]] || { echo "no Scarlett found" >&2; return 1; }
+
+  case "$key" in
+    direct-monitor) pattern="Direct Monitor" ;;
+    phantom)        pattern="Phantom Power" ;;
+    air)            pattern="Air" ;;
+    inst)           pattern="Level Capture Enum" ;;
+    *) echo "unknown key: $key" >&2; return 2 ;;
+  esac
+
+  numid=$(ctl_numid "$card" "$pattern")
+  [[ -n $numid ]] || { echo "control not found: $pattern" >&2; return 1; }
+
+  amixer -c "$card" cset "numid=$numid" "$value" >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------------------
+
+case "${1:-status}" in
+  status)   cmd_status ;;
+  quantum)  cmd_quantum "${2:-auto}" ;;
+  rate)     cmd_rate "${2:-auto}" ;;
+  scarlett) cmd_scarlett "${2:-}" "${3:-}" ;;
+  *) echo "usage: pro-audio-ctl {status|quantum <n|auto>|rate <hz|auto>|scarlett <key> <value>}" >&2; exit 2 ;;
+esac

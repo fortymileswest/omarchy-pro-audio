@@ -1,0 +1,8 @@
+# Editor / OS noise
+*~
+*.swp
+.DS_Store
+
+# Backups the setup script makes next to the files it edits
+*.bak
+*.bak-*

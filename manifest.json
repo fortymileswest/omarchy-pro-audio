@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "fortymileswest.pro-audio",
+  "name": "Pro Audio",
+  "version": "0.1.0",
+  "author": "fortymileswest",
+  "license": "MIT",
+  "description": "Low-latency audio control for DAW work: live sample rate and buffer size switching, level meters, Focusrite Scarlett hardware controls, and realtime/xrun diagnostics.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Pro Audio",
+    "description": "Sample rate, buffer size, level meters, and Scarlett interface controls.",
+    "category": "Audio",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showLatencyInBar": true,
+      "pollIntervalSec": 2
+    },
+    "schema": [
+      {
+        "key": "showLatencyInBar",
+        "type": "boolean",
+        "label": "Show latency in the bar",
+        "defaultValue": true
+      },
+      {
+        "key": "pollIntervalSec",
+        "type": "integer",
+        "label": "Status refresh interval (seconds)",
+        "min": 1,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 2
+      }
+    ]
+  }
+}
