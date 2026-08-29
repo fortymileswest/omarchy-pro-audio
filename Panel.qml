@@ -9,7 +9,7 @@ import "Model.js" as Model
 
 Panel {
   id: root
-  moduleName: "fortymileswest.pro-audio"
+  moduleName: "io.github.fortymileswest.pro-audio"
   ipcTarget: "pro-audio"
 
   // Resolved against the plugin directory so the panel keeps working whether it

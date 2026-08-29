@@ -46,8 +46,8 @@ normal scheduler.
 ## Install
 
 ```bash
-ln -s /path/to/this/repo ~/.config/omarchy/plugins/fortymileswest.pro-audio
-omarchy bar put fortymileswest.pro-audio --section right
+ln -s /path/to/this/repo ~/.config/omarchy/plugins/io.github.fortymileswest.pro-audio
+omarchy bar put io.github.fortymileswest.pro-audio --section right
 ```
 
 Saving any file under `~/.config/omarchy/plugins/` hot-reloads the plugin. Note

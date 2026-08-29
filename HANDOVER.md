@@ -9,10 +9,10 @@ The plugin is **feature-complete and running** on the author's machine. It is
 installed by symlink:
 
 ```
-~/.config/omarchy/plugins/fortymileswest.pro-audio -> this repo
+~/.config/omarchy/plugins/io.github.fortymileswest.pro-audio -> this repo
 ```
 
-and placed on the bar's right section (`omarchy bar put fortymileswest.pro-audio
+and placed on the bar's right section (`omarchy bar put io.github.fortymileswest.pro-audio
 --section right`). Because the symlink points at `/run/media/...`, the plugin
 disappears if that drive is unmounted. Copy the directory in instead if that
 matters.
@@ -76,9 +76,11 @@ Each of these was confirmed against real hardware, not just assumed:
   monitor, downsampled by a helper to a min/max envelope per column and streamed
   as JSON lines. Feasible, but it adds a capture stream to the graph — keep it
   active only while the panel is open.
-- **Publishing.** The manifest id is `fortymileswest.pro-audio`; Omarchy's
-  community convention is `io.github.<user>.<repo>`. Renaming means updating the
-  id in `manifest.json`, the symlink, and the `shell.json` bar entry together.
+- **Publishing.** Already carries the community id form,
+  `io.github.fortymileswest.pro-audio`. If it is ever renamed again, the id in
+  `manifest.json`, the `moduleName` in `Panel.qml`, the symlink under
+  `~/.config/omarchy/plugins/`, and the `shell.json` bar entry all have to move
+  together — miss one and the widget silently vanishes from the bar.
 - **Wider hardware support.** The Interface section hides itself when no Scarlett
   is present, so other interfaces degrade gracefully but gain nothing.
 
